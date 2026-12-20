@@ -1,0 +1,25 @@
+# Dependencies
+/node_modules
+/.pnp
+.pnp.*
+
+# Next.js
+/.next/
+/out/
+/build
+
+# Environment & Secrets (NEVER commit Drive refresh tokens!)
+.env
+.env.local
+.env*.local
+
+# Backups (contains user emails, votes, comments)
+/backups/*.json
+/backups/*.json.gz
+
+# Logs & OS
+npm-debug.log*
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
+next-env.d.ts
