@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getCurrentUser } from "@/lib/auth";
+import { requireRole, roleGuardErrorResponse } from "@/lib/rbac";
 import { query } from "@/lib/db";
 import { getOpenRequestsCount, listNoteRequests } from "@/lib/requests";
 
@@ -14,9 +14,9 @@ const createRequestSchema = z.object({
 });
 
 export async function GET(request: NextRequest) {
-  const user = await getCurrentUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const auth = await requireRole("viewer");
+  if (!auth.ok) {
+    return roleGuardErrorResponse(auth);
   }
 
   const rawStatus = new URL(request.url).searchParams.get("status");
@@ -28,10 +28,11 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const user = await getCurrentUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const auth = await requireRole("contributor");
+  if (!auth.ok) {
+    return roleGuardErrorResponse(auth);
   }
+  const user = auth.user;
 
   const body = await request.json().catch(() => null);
   const parsed = createRequestSchema.safeParse(body);

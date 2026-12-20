@@ -1,7 +1,9 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
 import {
+  Activity,
   ArrowBigDown,
   ArrowBigUp,
   ChevronDown,
@@ -12,13 +14,16 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  History,
   Loader2,
   MessageSquare,
   Pencil,
   RefreshCw,
+  RotateCcw,
   Search,
   Shield,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import {
@@ -56,6 +61,63 @@ export interface AdminCommentRow {
   file_name: string;
 }
 
+export interface TrashedResourceRow {
+  id: string;
+  account_name: string;
+  parent_drive_id: string;
+  title: string;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  folder_path: string | null;
+  uploader_email: string | null;
+  deleted_by_email: string | null;
+  deleted_at: string | null;
+  daysRemaining: number;
+  isExpired: boolean;
+}
+
+export interface TrashedFolderRow {
+  id: string;
+  account_name: string;
+  drive_folder_id: string;
+  name: string;
+  parent_drive_id: string | null;
+  root_folder_id: string;
+  folder_path: string;
+  deleted_by_email: string | null;
+  deleted_at: string | null;
+  nested_files_count: number;
+  daysRemaining: number;
+  isExpired: boolean;
+}
+
+export interface AuditLogRow {
+  id: string;
+  actor_email: string;
+  actor_role: string;
+  action: string;
+  target_type: string;
+  target_id: string | null;
+  target_label: string | null;
+  details: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AdminUserRow {
+  id: string;
+  email: string;
+  name: string;
+  role: "viewer" | "contributor" | "moderator" | "admin";
+  reputation_score: number;
+  last_login_at: string;
+  isEnvAdmin: boolean;
+}
+
+type PermanentDeleteTarget =
+  | { kind: "resource"; item: TrashedResourceRow }
+  | { kind: "folder"; item: TrashedFolderRow };
+
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
@@ -72,6 +134,7 @@ function formatDateTime(iso: string | null): string {
 }
 
 interface AdminDashboardProps {
+  userRole?: string;
   accounts: DriveAccountSection[];
   onResourceRenamed?: (updated: {
     id: string;
@@ -167,6 +230,7 @@ function buildFilteredBranches(
 }
 
 export default function AdminDashboard({
+  userRole = "admin",
   accounts,
   onResourceRenamed,
   onResourceDeleted,
@@ -174,14 +238,38 @@ export default function AdminDashboard({
   onFoldersRestored,
   onFoldersRenamed,
 }: AdminDashboardProps) {
-  const [activeTab, setActiveTab] = useState<"recent" | "all" | "comments">("recent");
+  const isAdmin = userRole === "admin";
+  const [activeTab, setActiveTab] = useState<
+    "recent" | "all" | "comments" | "trash" | "audit" | "users"
+  >("recent");
   const [recentUploads, setRecentUploads] = useState<AdminResourceRow[]>([]);
   const [allUploads, setAllUploads] = useState<AdminResourceRow[]>([]);
   const [commentsFeed, setCommentsFeed] = useState<AdminCommentRow[]>([]);
+  const [trashCount, setTrashCount] = useState<number>(0);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [tableFilter, setTableFilter] = useState<string>("");
   const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
+
+  // Trash / Restore state
+  const [trashedResources, setTrashedResources] = useState<
+    TrashedResourceRow[]
+  >([]);
+  const [trashedFolders, setTrashedFolders] = useState<TrashedFolderRow[]>([]);
+  const [loadingTrash, setLoadingTrash] = useState<boolean>(false);
+  const [restoringKey, setRestoringKey] = useState<string | null>(null);
+  const [permanentTarget, setPermanentTarget] =
+    useState<PermanentDeleteTarget | null>(null);
+  const [deletingPermanent, setDeletingPermanent] = useState<boolean>(false);
+
+  // Audit logs state
+  const [auditLogs, setAuditLogs] = useState<AuditLogRow[]>([]);
+  const [loadingAudit, setLoadingAudit] = useState<boolean>(false);
+
+  // Users & Roles state (Admin only)
+  const [usersList, setUsersList] = useState<AdminUserRow[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState<boolean>(false);
+  const [updatingUserId, setUpdatingUserId] = useState<string | null>(null);
 
   // Rename modal state
   const [renameTarget, setRenameTarget] = useState<AdminResourceRow | null>(null);
@@ -196,7 +284,7 @@ export default function AdminDashboard({
   const [renamingFolder, setRenamingFolder] = useState<boolean>(false);
   const [renameFolderError, setRenameFolderError] = useState<string | null>(null);
 
-  // Delete confirmation modal state (optimistic delete, closes immediately)
+  // Delete confirmation modal state (optimistic soft-delete, closes immediately)
   const [deleteTarget, setDeleteTarget] = useState<AdminResourceRow | null>(null);
   const [deleteFolderTarget, setDeleteFolderTarget] =
     useState<DeleteFolderTarget | null>(null);
@@ -218,6 +306,7 @@ export default function AdminDashboard({
       setRecentUploads(data.recentUploads || []);
       setAllUploads(data.allUploads || []);
       setCommentsFeed(data.commentsFeed || []);
+      setTrashCount(data.trashCount ?? 0);
     } catch {
       setError("Network error while loading admin dashboard.");
     } finally {
@@ -225,9 +314,70 @@ export default function AdminDashboard({
     }
   }, []);
 
+  const loadTrash = useCallback(async () => {
+    setLoadingTrash(true);
+    try {
+      const res = await fetch("/api/admin/trash", { cache: "no-store" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setError(data.error || `Failed to load trash (HTTP ${res.status})`);
+        return;
+      }
+      const data = await res.json();
+      const files = (data.resources || []) as TrashedResourceRow[];
+      const folders = (data.folders || []) as TrashedFolderRow[];
+      setTrashedResources(files);
+      setTrashedFolders(folders);
+      setTrashCount(files.length + folders.length);
+    } catch {
+      setError("Network error while loading trash.");
+    } finally {
+      setLoadingTrash(false);
+    }
+  }, []);
+
+  const loadAuditLogs = useCallback(async () => {
+    setLoadingAudit(true);
+    try {
+      const res = await fetch("/api/admin/audit-logs", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      setAuditLogs(data.logs || []);
+    } catch {
+      // Non-fatal
+    } finally {
+      setLoadingAudit(false);
+    }
+  }, []);
+
+  const loadUsers = useCallback(async () => {
+    if (!isAdmin) return;
+    setLoadingUsers(true);
+    try {
+      const res = await fetch("/api/admin/users", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      setUsersList(data.users || []);
+    } catch {
+      // Non-fatal
+    } finally {
+      setLoadingUsers(false);
+    }
+  }, [isAdmin]);
+
   useEffect(() => {
     loadOverview();
   }, [loadOverview]);
+
+  useEffect(() => {
+    if (activeTab === "trash") {
+      loadTrash();
+    } else if (activeTab === "audit") {
+      loadAuditLogs();
+    } else if (activeTab === "users" && isAdmin) {
+      loadUsers();
+    }
+  }, [activeTab, isAdmin, loadTrash, loadAuditLogs, loadUsers]);
 
   const { roots: rootFolders, flatOptions: allFolderNodes } = useMemo(
     () => buildFolderTree(accounts),
@@ -370,6 +520,12 @@ export default function AdminDashboard({
       target.node.accountName,
       target.descendantFolderIds,
       target.descendantResourceIds
+    );
+    setTrashCount(
+      (prev) =>
+        prev +
+        target.descendantFolderIds.length +
+        target.descendantResourceIds.length
     );
 
     // 2. Execute DELETE /api/admin/folders/[id] in background
@@ -574,6 +730,7 @@ export default function AdminDashboard({
     setRecentUploads((prev) => prev.filter((r) => r.id !== deletedId));
     setAllUploads((prev) => prev.filter((r) => r.id !== deletedId));
     setCommentsFeed((prev) => prev.filter((c) => c.resource_id !== deletedId));
+    setTrashCount((prev) => prev + 1);
 
     // 2. Execute DELETE in background without blocking the UI or refetching
     void (async () => {
@@ -587,6 +744,7 @@ export default function AdminDashboard({
         }
         onResourceDeleted?.(deletedId);
       } catch (err) {
+        setTrashCount((prev) => Math.max(0, prev - 1));
         // Restore only the failed item & its comments back into UI state
         if (wasInRecent) {
           setRecentUploads((prev) =>
@@ -651,6 +809,138 @@ export default function AdminDashboard({
       setAllUploads(decrementCount);
     } finally {
       setDeletingCommentId(null);
+    }
+  }
+
+  async function handleRestoreResource(row: TrashedResourceRow) {
+    const key = `res:${row.id}`;
+    setRestoringKey(key);
+    setError(null);
+    try {
+      const res = await fetch(`/api/admin/resources/${row.id}/restore`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || `Failed to restore "${row.title}".`);
+        return;
+      }
+
+      const restoredFolders: DriveFolderItem[] = data.restoredFolders || [];
+      if (restoredFolders.length > 0) {
+        onFoldersRestored?.(row.account_name, restoredFolders);
+      }
+      setTrashedResources((prev) => prev.filter((item) => item.id !== row.id));
+      if (restoredFolders.length > 0) {
+        const restoredFolderIds = new Set(restoredFolders.map((f) => f.id));
+        setTrashedFolders((prev) =>
+          prev.filter((f) => !restoredFolderIds.has(f.drive_folder_id))
+        );
+      }
+      await loadTrash();
+      await loadOverview();
+    } catch {
+      setError(`Network error while restoring "${row.title}".`);
+    } finally {
+      setRestoringKey(null);
+    }
+  }
+
+  async function handleRestoreFolder(folder: TrashedFolderRow) {
+    const key = `folder:${folder.drive_folder_id}`;
+    setRestoringKey(key);
+    setError(null);
+    try {
+      const params = new URLSearchParams({ accountName: folder.account_name });
+      const res = await fetch(
+        `/api/admin/folders/${encodeURIComponent(folder.drive_folder_id)}/restore?${params.toString()}`,
+        { method: "POST" }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || `Failed to restore folder "${folder.name}".`);
+        return;
+      }
+
+      const restoredFolders: DriveFolderItem[] = data.restoredFolders || [];
+      if (restoredFolders.length > 0) {
+        onFoldersRestored?.(folder.account_name, restoredFolders);
+      }
+      await loadTrash();
+      await loadOverview();
+    } catch {
+      setError(`Network error while restoring folder "${folder.name}".`);
+    } finally {
+      setRestoringKey(null);
+    }
+  }
+
+  async function handlePermanentDeleteConfirm() {
+    if (!permanentTarget) return;
+    setDeletingPermanent(true);
+    setError(null);
+    try {
+      if (permanentTarget.kind === "resource") {
+        const row = permanentTarget.item;
+        const res = await fetch(`/api/admin/resources/${row.id}/permanent`, {
+          method: "DELETE",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setError(data.error || `Failed to permanently delete "${row.title}".`);
+          return;
+        }
+        setTrashedResources((prev) => prev.filter((item) => item.id !== row.id));
+        setTrashCount((prev) => Math.max(0, prev - 1));
+      } else {
+        const folder = permanentTarget.item;
+        const params = new URLSearchParams({ accountName: folder.account_name });
+        const res = await fetch(
+          `/api/admin/folders/${encodeURIComponent(folder.drive_folder_id)}/permanent?${params.toString()}`,
+          { method: "DELETE" }
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setError(
+            data.error || `Failed to permanently delete folder "${folder.name}".`
+          );
+          return;
+        }
+        await loadTrash();
+      }
+      setPermanentTarget(null);
+    } catch {
+      setError("Network error while permanently deleting item.");
+    } finally {
+      setDeletingPermanent(false);
+    }
+  }
+
+  async function handleUserRoleChange(
+    userRow: AdminUserRow,
+    newRole: AdminUserRow["role"]
+  ) {
+    if (userRow.role === newRole) return;
+    setUpdatingUserId(userRow.id);
+    setError(null);
+    try {
+      const res = await fetch("/api/admin/users", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: userRow.id, role: newRole }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || "Failed to update user role.");
+        return;
+      }
+      setUsersList((prev) =>
+        prev.map((u) => (u.id === userRow.id ? { ...u, role: newRole } : u))
+      );
+    } catch {
+      setError("Network error while updating user role.");
+    } finally {
+      setUpdatingUserId(null);
     }
   }
 
@@ -734,9 +1024,24 @@ export default function AdminDashboard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isAdmin && (
+            <Link
+              href="/admin/health"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+            >
+              <Activity className="h-3.5 w-3.5" />
+              <span>System Health</span>
+            </Link>
+          )}
+
           <button
             type="button"
-            onClick={loadOverview}
+            onClick={() => {
+              loadOverview();
+              if (activeTab === "trash") loadTrash();
+              if (activeTab === "audit") loadAuditLogs();
+              if (activeTab === "users" && isAdmin) loadUsers();
+            }}
             disabled={loading}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
@@ -744,7 +1049,7 @@ export default function AdminDashboard({
             <span>Refresh</span>
           </button>
 
-          <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1">
+          <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-slate-50 p-1">
             <button
               type="button"
               onClick={() => setActiveTab("recent")}
@@ -778,6 +1083,44 @@ export default function AdminDashboard({
             >
               Comments Feed
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("trash")}
+              className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                activeTab === "trash"
+                  ? "bg-white text-slate-900 shadow-sm"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>Trash / Restore ({trashCount})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("audit")}
+              className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                activeTab === "audit"
+                  ? "bg-white text-slate-900 shadow-sm"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <History className="h-3.5 w-3.5" />
+              <span>Audit Log</span>
+            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("users")}
+                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  activeTab === "users"
+                    ? "bg-white text-slate-900 shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+              >
+                <Users className="h-3.5 w-3.5" />
+                <span>Users &amp; Roles</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -1061,7 +1404,7 @@ export default function AdminDashboard({
             )}
           </div>
         </div>
-      ) : (
+      ) : activeTab === "comments" ? (
         <div className="space-y-3">
           {commentsFeed.length === 0 ? (
             <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
@@ -1102,6 +1445,306 @@ export default function AdminDashboard({
                   </span>
                 </button>
               </article>
+            ))
+          )}
+        </div>
+      ) : activeTab === "trash" ? (
+        <div className="space-y-5">
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">
+                Trash &amp; 30-Day Restore Window
+              </h2>
+              <p className="text-xs text-slate-500">
+                Deleted files and folders are preserved for 30 days so they can be restored cleanly from Google Drive Trash.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={loadTrash}
+              disabled={loadingTrash}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${loadingTrash ? "animate-spin" : ""}`}
+              />
+              <span>Refresh Trash</span>
+            </button>
+          </div>
+
+          {loadingTrash ? (
+            <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500">
+              <Loader2 className="h-4 w-4 animate-spin text-emerald-600" />
+              <span>Loading trashed items...</span>
+            </div>
+          ) : trashedFolders.length === 0 && trashedResources.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
+              Trash is empty. Soft-deleted files and folders will appear here for 30 days.
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {trashedFolders.length > 0 && (
+                <div className="space-y-2.5">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                    Trashed Folders ({trashedFolders.length})
+                  </h3>
+                  {trashedFolders.map((folder) => {
+                    const isRestoring =
+                      restoringKey === `folder:${folder.drive_folder_id}`;
+                    return (
+                      <div
+                        key={`${folder.account_name}:${folder.drive_folder_id}`}
+                        className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Folder className="h-4 w-4 shrink-0 text-amber-500" />
+                            <span className="truncate text-sm font-semibold text-slate-900">
+                              {folder.folder_path || folder.name}
+                            </span>
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                                folder.isExpired
+                                  ? "bg-red-100 text-red-700"
+                                  : "bg-amber-50 text-amber-800"
+                              }`}
+                            >
+                              {folder.isExpired
+                                ? "Restore window expired"
+                                : `${folder.daysRemaining}d left to restore`}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+                            <span>
+                              {folder.nested_files_count} direct trashed file
+                              {folder.nested_files_count === 1 ? "" : "s"}
+                            </span>
+                            <span>
+                              Deleted: {formatDateTime(folder.deleted_at)}
+                            </span>
+                            {folder.deleted_by_email && (
+                              <span>By: {folder.deleted_by_email}</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={folder.isExpired || isRestoring}
+                            onClick={() => handleRestoreFolder(folder)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>
+                              {isRestoring ? "Restoring..." : "Restore Folder"}
+                            </span>
+                          </button>
+
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPermanentTarget({
+                                  kind: "folder",
+                                  item: folder,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span>Delete Permanently</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {trashedResources.length > 0 && (
+                <div className="space-y-2.5">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                    Trashed Files ({trashedResources.length})
+                  </h3>
+                  {trashedResources.map((row) => {
+                    const isRestoring = restoringKey === `res:${row.id}`;
+                    return (
+                      <div
+                        key={row.id}
+                        className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:flex-row sm:items-center sm:justify-between"
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <FileText className="h-4 w-4 shrink-0 text-slate-500" />
+                            <span className="truncate text-sm font-semibold text-slate-900">
+                              {row.title}
+                            </span>
+                            <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                              {formatBytes(row.size_bytes)}
+                            </span>
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-[11px] font-semibold ${
+                                row.isExpired
+                                  ? "bg-red-100 text-red-700"
+                                  : "bg-amber-50 text-amber-800"
+                              }`}
+                            >
+                              {row.isExpired
+                                ? "Restore window expired"
+                                : `${row.daysRemaining}d left to restore`}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
+                            <span className="truncate">{row.file_name}</span>
+                            {row.folder_path && <span>• {row.folder_path}</span>}
+                            <span>
+                              Deleted: {formatDateTime(row.deleted_at)}
+                            </span>
+                            {row.deleted_by_email && (
+                              <span>By: {row.deleted_by_email}</span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={row.isExpired || isRestoring}
+                            onClick={() => handleRestoreResource(row)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>
+                              {isRestoring ? "Restoring..." : "Restore"}
+                            </span>
+                          </button>
+
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPermanentTarget({
+                                  kind: "resource",
+                                  item: row,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 hover:bg-red-100"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              <span>Delete Permanently</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      ) : activeTab === "audit" ? (
+        <div className="space-y-3">
+          {loadingAudit ? (
+            <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500">
+              <Loader2 className="h-4 w-4 animate-spin text-emerald-600" />
+              <span>Loading audit log...</span>
+            </div>
+          ) : auditLogs.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
+              No moderation or admin events recorded yet.
+            </div>
+          ) : (
+            auditLogs.map((log) => (
+              <div
+                key={log.id}
+                className="flex flex-col gap-1.5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="rounded-md bg-slate-900 px-2 py-0.5 font-mono text-[11px] font-semibold text-white">
+                      {log.action}
+                    </span>
+                    <span className="font-semibold text-slate-900">
+                      {log.actor_email}
+                    </span>
+                    <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                      {log.actor_role}
+                    </span>
+                  </div>
+                  <p className="truncate text-xs text-slate-600">
+                    Target:{" "}
+                    <span className="font-medium text-slate-900">
+                      {log.target_label || log.target_id || log.target_type}
+                    </span>{" "}
+                    ({log.target_type})
+                  </p>
+                </div>
+                <span className="shrink-0 text-xs text-slate-400">
+                  {formatDateTime(log.created_at)}
+                </span>
+              </div>
+            ))
+          )}
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {loadingUsers ? (
+            <div className="flex items-center justify-center gap-2 rounded-2xl border border-slate-200 bg-white py-12 text-sm text-slate-500">
+              <Loader2 className="h-4 w-4 animate-spin text-emerald-600" />
+              <span>Loading users...</span>
+            </div>
+          ) : usersList.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500">
+              No users found.
+            </div>
+          ) : (
+            usersList.map((u) => (
+              <div
+                key={u.id}
+                className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:flex-row sm:items-center sm:justify-between"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-slate-900">
+                      {u.email}
+                    </span>
+                    {u.isEnvAdmin && (
+                      <span className="rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
+                        ADMIN_EMAILS
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    Reputation: {u.reputation_score} • Last login:{" "}
+                    {formatDateTime(u.last_login_at)}
+                  </p>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  <label className="text-xs font-medium text-slate-500">
+                    Role:
+                  </label>
+                  <select
+                    value={u.role}
+                    disabled={updatingUserId === u.id || u.isEnvAdmin}
+                    onChange={(e) =>
+                      handleUserRoleChange(
+                        u,
+                        e.target.value as AdminUserRow["role"]
+                      )
+                    }
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-emerald-600 focus:outline-none disabled:opacity-50"
+                  >
+                    <option value="viewer">viewer</option>
+                    <option value="contributor">contributor</option>
+                    <option value="moderator">moderator</option>
+                    <option value="admin">admin</option>
+                  </select>
+                </div>
+              </div>
             ))
           )}
         </div>
@@ -1251,8 +1894,7 @@ export default function AdminDashboard({
               ({deleteTarget.file_name})?
             </p>
             <p className="mt-2 text-xs text-slate-500">
-              This will move the file to Google Drive Trash and permanently remove it
-              along with its votes and comments from Supabase.
+              This will move the file to Google Drive Trash and Trash in Supabase. You can restore it within 30 days under Admin → Trash / Restore.
             </p>
 
             <div className="mt-5 flex justify-end gap-2">
@@ -1268,7 +1910,7 @@ export default function AdminDashboard({
                 onClick={handleDeleteConfirm}
                 className="rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700"
               >
-                Confirm Delete
+                Move to Trash
               </button>
             </div>
           </div>
@@ -1301,9 +1943,9 @@ export default function AdminDashboard({
               Path: {deleteFolderTarget.node.path}
             </p>
 
-            <div className="mt-3 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800 space-y-1">
+            <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900 space-y-1">
               <p className="font-semibold">
-                This will permanently remove:
+                This will move to Trash (30-day restore window):
               </p>
               <ul className="list-disc pl-4 space-y-0.5">
                 <li>
@@ -1313,15 +1955,14 @@ export default function AdminDashboard({
                 </li>
                 <li>
                   {deleteFolderTarget.nestedFilesCount} file
-                  {deleteFolderTarget.nestedFilesCount === 1 ? "" : "s"} (along with
-                  their votes and comments)
+                  {deleteFolderTarget.nestedFilesCount === 1 ? "" : "s"} (votes and
+                  comments are preserved while in Trash)
                 </li>
               </ul>
             </div>
 
             <p className="mt-2.5 text-xs text-slate-500">
-              The folder and all nested contents will be moved to Google Drive Trash
-              and removed from Supabase.
+              You can restore this folder within 30 days under Admin → Trash / Restore, or purge it permanently later.
             </p>
 
             <div className="mt-5 flex justify-end gap-2">
@@ -1337,7 +1978,56 @@ export default function AdminDashboard({
                 onClick={handleDeleteFolderConfirm}
                 className="rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700"
               >
-                Confirm Delete Folder
+                Move Folder to Trash
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Permanent Delete Confirmation Modal */}
+      {permanentTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-red-700">
+                Permanently Delete{" "}
+                {permanentTarget.kind === "folder" ? "Folder" : "File"}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setPermanentTarget(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <p className="mt-3 text-sm text-slate-700">
+              This action is irreversible. It will permanently delete{" "}
+              <span className="font-semibold text-slate-900">
+                {permanentTarget.kind === "folder"
+                  ? permanentTarget.item.folder_path || permanentTarget.item.name
+                  : permanentTarget.item.title}
+              </span>{" "}
+              from Google Drive AND wipe its Supabase records.
+            </p>
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPermanentTarget(null)}
+                className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingPermanent}
+                onClick={handlePermanentDeleteConfirm}
+                className="rounded-xl bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {deletingPermanent ? "Deleting..." : "Delete Forever"}
               </button>
             </div>
           </div>

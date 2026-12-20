@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUser } from "@/lib/auth";
-import { syncAllDriveAccounts } from "@/lib/drive";
+import { requireRole, roleGuardErrorResponse } from "@/lib/rbac";
+import { runGuardedDriveSync } from "@/lib/auto-sync";
 import { getEnv } from "@/lib/env";
 
 export async function POST(request: NextRequest) {
@@ -10,15 +10,19 @@ export async function POST(request: NextRequest) {
     syncApiSecret.length > 0 && authHeader === `Bearer ${syncApiSecret}`;
 
   if (!bearerValid) {
-    const user = await getCurrentUser();
-    if (!user || user.role !== "admin") {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    const auth = await requireRole("admin");
+    if (!auth.ok) {
+      return roleGuardErrorResponse(auth);
     }
   }
 
   try {
-    const summaries = await syncAllDriveAccounts();
-    return NextResponse.json({ ok: true, summaries });
+    const result = await runGuardedDriveSync("manual");
+    return NextResponse.json({
+      ok: true,
+      skipped: result.skipped,
+      summaries: result.summaries,
+    });
   } catch (err) {
     console.error("[API SYNC ERROR]", err);
     return NextResponse.json(

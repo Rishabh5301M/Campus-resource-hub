@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireAdminUser } from "@/lib/auth";
+import { requireRole, roleGuardErrorResponse } from "@/lib/rbac";
+import { getRequestIp, recordAuditLog } from "@/lib/audit";
 import { query } from "@/lib/db";
 import { findDriveAccount, renameDriveFile, trashDriveFile } from "@/lib/drive";
 
@@ -17,9 +18,9 @@ export async function PATCH(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAdminUser();
+  const auth = await requireRole("moderator");
   if (!auth.ok) {
-    return NextResponse.json({ error: auth.error }, { status: auth.status });
+    return roleGuardErrorResponse(auth);
   }
 
   const { id } = await context.params;
@@ -114,6 +115,22 @@ export async function PATCH(
       [target.drive_folder_id, newPath]
     );
 
+    await recordAuditLog({
+      actorUserId: auth.user.id,
+      actorEmail: auth.user.email,
+      actorRole: auth.user.role,
+      action: "folder.rename",
+      targetType: "folder",
+      targetId: target.drive_folder_id,
+      targetLabel: newPath,
+      details: {
+        oldPath,
+        newPath,
+        updatedSubfoldersCount: updatedRows.rows.length,
+      },
+      ipAddress: getRequestIp(request),
+    });
+
     return NextResponse.json({
       ok: true,
       accountName: target.account_name,
@@ -141,9 +158,9 @@ export async function DELETE(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAdminUser();
+  const auth = await requireRole("moderator");
   if (!auth.ok) {
-    return NextResponse.json({ error: auth.error }, { status: auth.status });
+    return roleGuardErrorResponse(auth);
   }
 
   const { id } = await context.params;
@@ -155,10 +172,11 @@ export async function DELETE(
     account_name: string;
     drive_folder_id: string;
     name: string;
+    folder_path: string;
     parent_drive_id: string | null;
     root_folder_id: string;
   }>(
-    `SELECT account_name, drive_folder_id, name, parent_drive_id, root_folder_id
+    `SELECT account_name, drive_folder_id, name, folder_path, parent_drive_id, root_folder_id
      FROM drive_folders
      WHERE drive_folder_id = $1
        AND is_deleted = FALSE
@@ -218,8 +236,8 @@ export async function DELETE(
       ])
     );
 
-    // Run Google Drive folder trashing (trashes all nested contents in Drive)
-    // and Supabase deletion (resource_chunks, votes, comments, resources, drive_folders) in parallel.
+    // Soft-delete folder subtree & nested resources in Supabase (preserving 30-day restore window)
+    // and move target folder to Google Drive Trash in parallel.
     const [, dbResult] = await Promise.all([
       trashDriveFile({
         accountName: target.account_name,
@@ -229,41 +247,61 @@ export async function DELETE(
         deleted_resource_count: number;
         deleted_folder_count: number;
       }>(
-        `WITH deleted_resources AS (
-           DELETE FROM resources
-           WHERE account_name = $1 AND parent_drive_id = ANY($2::text[])
+        `WITH soft_deleted_resources AS (
+           UPDATE resources
+           SET is_deleted = TRUE,
+               deleted_at = COALESCE(deleted_at, NOW()),
+               deleted_by_user_id = COALESCE(deleted_by_user_id, $3),
+               updated_at = NOW()
+           WHERE account_name = $1
+             AND parent_drive_id = ANY($2::text[])
+             AND is_deleted = FALSE
            RETURNING id
          ),
-         deleted_chunks AS (
-           DELETE FROM resource_chunks
-           WHERE resource_id IN (SELECT id FROM deleted_resources)
-         ),
-         deleted_votes AS (
-           DELETE FROM votes
-           WHERE resource_id IN (SELECT id FROM deleted_resources)
-         ),
-         deleted_comments AS (
-           DELETE FROM comments
-           WHERE resource_id IN (SELECT id FROM deleted_resources)
-         ),
-         deleted_folders AS (
-           DELETE FROM drive_folders
-           WHERE account_name = $1 AND drive_folder_id = ANY($2::text[])
+         soft_deleted_folders AS (
+           UPDATE drive_folders
+           SET is_deleted = TRUE,
+               deleted_at = COALESCE(deleted_at, NOW()),
+               deleted_by_user_id = COALESCE(deleted_by_user_id, $3),
+               updated_at = NOW()
+           WHERE account_name = $1
+             AND drive_folder_id = ANY($2::text[])
+             AND is_deleted = FALSE
            RETURNING drive_folder_id
          )
          SELECT
-           (SELECT COUNT(*)::int FROM deleted_resources) AS deleted_resource_count,
-           (SELECT COUNT(*)::int FROM deleted_folders) AS deleted_folder_count`,
-        [target.account_name, folderIds]
+           (SELECT COUNT(*)::int FROM soft_deleted_resources) AS deleted_resource_count,
+           (SELECT COUNT(*)::int FROM soft_deleted_folders) AS deleted_folder_count`,
+        [target.account_name, folderIds, auth.user.id]
       ),
     ]);
 
+    const deletedResourcesCount = dbResult.rows[0]?.deleted_resource_count ?? 0;
+    const deletedFoldersCount =
+      dbResult.rows[0]?.deleted_folder_count ?? folderIds.length;
+
+    await recordAuditLog({
+      actorUserId: auth.user.id,
+      actorEmail: auth.user.email,
+      actorRole: auth.user.role,
+      action: "folder.soft_delete",
+      targetType: "folder",
+      targetId: target.drive_folder_id,
+      targetLabel: target.folder_path || target.name,
+      details: {
+        deletedResourcesCount,
+        deletedFoldersCount,
+      },
+      ipAddress: getRequestIp(request),
+    });
+
     return NextResponse.json({
       ok: true,
+      softDeleted: true,
       deletedFolderId: target.drive_folder_id,
       deletedFolderIds: folderIds,
-      deletedResourcesCount: dbResult.rows[0]?.deleted_resource_count ?? 0,
-      deletedFoldersCount: dbResult.rows[0]?.deleted_folder_count ?? folderIds.length,
+      deletedResourcesCount,
+      deletedFoldersCount,
     });
   } catch (err) {
     console.error("[ADMIN FOLDER DELETE ERROR]", {
@@ -271,7 +309,7 @@ export async function DELETE(
       err,
     });
     return NextResponse.json(
-      { error: "Failed to delete folder from Google Drive" },
+      { error: "Failed to move folder to Google Drive Trash" },
       { status: 502 }
     );
   }

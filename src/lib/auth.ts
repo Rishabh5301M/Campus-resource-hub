@@ -9,12 +9,44 @@ export const SESSION_COOKIE_NAME = "resource_hub_session";
 export const OAUTH_STATE_COOKIE_NAME = "resource_hub_oauth_state";
 export const OAUTH_NONCE_COOKIE_NAME = "resource_hub_oauth_nonce";
 
+export type AuthRole = "viewer" | "contributor" | "moderator" | "admin";
+
 export interface SessionUser {
   id: string;
   email: string;
   name: string;
   avatarUrl: string | null;
-  role: "student" | "faculty" | "admin";
+  role: AuthRole;
+}
+
+declare global {
+  // eslint-disable-next-line no-var
+  var __resourceHubRoleCache:
+    | Map<string, { role: AuthRole; expiresAt: number }>
+    | undefined;
+}
+
+function getRoleCache() {
+  if (!globalThis.__resourceHubRoleCache) {
+    globalThis.__resourceHubRoleCache = new Map();
+  }
+  return globalThis.__resourceHubRoleCache;
+}
+
+export function invalidateUserRoleCache(userId: string): void {
+  getRoleCache().delete(userId);
+}
+
+function coerceSessionRole(raw: unknown): AuthRole {
+  if (
+    raw === "viewer" ||
+    raw === "contributor" ||
+    raw === "moderator" ||
+    raw === "admin"
+  ) {
+    return raw;
+  }
+  return "contributor";
 }
 
 export class NonCollegeEmailError extends Error {
@@ -92,10 +124,10 @@ export function isAuthorizedEmailClaims(params: {
   email: string;
   emailVerified: boolean;
   hd?: string;
-}): { allowed: boolean; role: "student" | "faculty" | "admin" } {
+}): { allowed: boolean; role: AuthRole } {
   const env = getEnv();
   if (!params.emailVerified) {
-    return { allowed: false, role: "student" };
+    return { allowed: false, role: "contributor" };
   }
 
   const normalizedEmail = params.email.trim().toLowerCase();
@@ -106,11 +138,11 @@ export function isAuthorizedEmailClaims(params: {
   }
 
   if (env.extraAllowedEmails.includes(normalizedEmail)) {
-    return { allowed: true, role: "faculty" };
+    return { allowed: true, role: "contributor" };
   }
 
   if (env.allowAnyEmailDomain) {
-    return { allowed: true, role: "student" };
+    return { allowed: true, role: "contributor" };
   }
 
   const hdClaim = (params.hd || "").trim().toLowerCase();
@@ -121,10 +153,10 @@ export function isAuthorizedEmailClaims(params: {
   );
 
   if (matchesAllowedDomain) {
-    return { allowed: true, role: "student" };
+    return { allowed: true, role: "contributor" };
   }
 
-  return { allowed: false, role: "student" };
+  return { allowed: false, role: "contributor" };
 }
 
 /**
@@ -178,7 +210,7 @@ export async function verifyStudentGoogleCallback(params: {
     email: string;
     name: string;
     avatar_url: string | null;
-    role: "student" | "faculty" | "admin";
+    role: string;
   }>(
     `INSERT INTO users (email, name, avatar_url, role, last_login_at)
      VALUES ($1, $2, $3, $4, NOW())
@@ -187,7 +219,8 @@ export async function verifyStudentGoogleCallback(params: {
            avatar_url = EXCLUDED.avatar_url,
            role = CASE
              WHEN EXCLUDED.role = 'admin' THEN 'admin'
-             ELSE users.role
+             WHEN users.role IN ('viewer', 'contributor', 'moderator', 'admin') THEN users.role
+             ELSE 'contributor'
            END,
            last_login_at = NOW()
      RETURNING id, email, name, avatar_url, role`,
@@ -195,12 +228,15 @@ export async function verifyStudentGoogleCallback(params: {
   );
 
   const row = result.rows[0];
+  const resolvedRole = coerceSessionRole(row.role);
+  invalidateUserRoleCache(row.id);
+
   return {
     id: row.id,
     email: row.email,
     name: row.name,
     avatarUrl: row.avatar_url,
-    role: row.role,
+    role: resolvedRole,
   };
 }
 
@@ -231,10 +267,7 @@ export async function verifySessionToken(
       email: payload.email,
       name: typeof payload.name === "string" ? payload.name : payload.email,
       avatarUrl: typeof payload.avatarUrl === "string" ? payload.avatarUrl : null,
-      role:
-        payload.role === "admin" || payload.role === "faculty"
-          ? payload.role
-          : "student",
+      role: coerceSessionRole(payload.role),
     };
   } catch {
     return null;
@@ -250,10 +283,29 @@ export async function getCurrentUser(): Promise<SessionUser | null> {
   if (isAdminEmail(user.email)) {
     return { ...user, role: "admin" };
   }
-  if (user.role === "admin") {
-    return { ...user, role: "student" };
+
+  const cache = getRoleCache();
+  const cached = cache.get(user.id);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { ...user, role: cached.role };
   }
-  return user;
+
+  try {
+    const dbRes = await query<{ role: string }>(
+      `SELECT role FROM users WHERE id = $1 LIMIT 1`,
+      [user.id]
+    );
+    const dbRole = dbRes.rows[0]?.role;
+    const resolved = dbRole
+      ? coerceSessionRole(dbRole)
+      : user.role === "admin"
+        ? "contributor"
+        : user.role;
+    cache.set(user.id, { role: resolved, expiresAt: Date.now() + 15_000 });
+    return { ...user, role: resolved };
+  } catch {
+    return user.role === "admin" ? { ...user, role: "contributor" } : user;
+  }
 }
 
 export async function requireAdminUser(): Promise<
@@ -264,8 +316,8 @@ export async function requireAdminUser(): Promise<
   if (!user) {
     return { ok: false, status: 401, error: "Unauthorized" };
   }
-  if (!isAdminEmail(user.email)) {
+  if (!isAdminEmail(user.email) && user.role !== "admin") {
     return { ok: false, status: 403, error: "Forbidden" };
   }
-  return { ok: true, user };
+  return { ok: true, user: { ...user, role: "admin" } };
 }

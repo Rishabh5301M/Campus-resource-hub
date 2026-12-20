@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getCurrentUser } from "@/lib/auth";
+import { requireRole, roleGuardErrorResponse } from "@/lib/rbac";
 import { ensureNestedFolders } from "@/lib/drive";
 
 const ensureSchema = z.object({
@@ -10,9 +10,9 @@ const ensureSchema = z.object({
 });
 
 export async function POST(request: NextRequest) {
-  const user = await getCurrentUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const auth = await requireRole("contributor");
+  if (!auth.ok) {
+    return roleGuardErrorResponse(auth);
   }
 
   const body = await request.json().catch(() => null);

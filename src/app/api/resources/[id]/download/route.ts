@@ -1,6 +1,6 @@
 import { Readable } from "node:stream";
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUser } from "@/lib/auth";
+import { requireRole, roleGuardErrorResponse } from "@/lib/rbac";
 import { query } from "@/lib/db";
 import { downloadDriveFileStream } from "@/lib/drive";
 
@@ -8,9 +8,9 @@ export async function GET(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const user = await getCurrentUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const auth = await requireRole("viewer");
+  if (!auth.ok) {
+    return roleGuardErrorResponse(auth);
   }
 
   const { id } = await context.params;
@@ -39,6 +39,13 @@ export async function GET(
       accountName: resource.account_name,
       driveFileId: resource.drive_file_id,
     });
+
+    if (!inline) {
+      void query(
+        `UPDATE resources SET download_count = download_count + 1 WHERE id = $1`,
+        [id]
+      ).catch(() => undefined);
+    }
 
     const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
     const disposition = inline ? "inline" : "attachment";

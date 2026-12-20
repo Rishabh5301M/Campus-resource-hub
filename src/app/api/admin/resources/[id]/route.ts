@@ -1,7 +1,8 @@
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { requireAdminUser } from "@/lib/auth";
+import { requireRole, roleGuardErrorResponse } from "@/lib/rbac";
+import { getRequestIp, recordAuditLog } from "@/lib/audit";
 import { query } from "@/lib/db";
 import { renameDriveFile, trashDriveFile } from "@/lib/drive";
 
@@ -18,9 +19,9 @@ export async function PATCH(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAdminUser();
+  const auth = await requireRole("moderator");
   if (!auth.ok) {
-    return NextResponse.json({ error: auth.error }, { status: auth.status });
+    return roleGuardErrorResponse(auth);
   }
 
   const { id } = await context.params;
@@ -87,6 +88,22 @@ export async function PATCH(
       [id, newTitle, updatedDrive.name, updatedDrive.modifiedTime]
     );
 
+    await recordAuditLog({
+      actorUserId: auth.user.id,
+      actorEmail: auth.user.email,
+      actorRole: auth.user.role,
+      action: "resource.rename",
+      targetType: "resource",
+      targetId: id,
+      targetLabel: dbUpdated.rows[0].file_name,
+      details: {
+        previousFileName: existing.file_name,
+        newTitle: dbUpdated.rows[0].title,
+        newFileName: dbUpdated.rows[0].file_name,
+      },
+      ipAddress: getRequestIp(request),
+    });
+
     return NextResponse.json({ resource: dbUpdated.rows[0] });
   } catch (err) {
     console.error("[ADMIN RENAME ERROR]", { resourceId: id, err });
@@ -98,12 +115,12 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const auth = await requireAdminUser();
+  const auth = await requireRole("moderator");
   if (!auth.ok) {
-    return NextResponse.json({ error: auth.error }, { status: auth.status });
+    return roleGuardErrorResponse(auth);
   }
 
   const { id } = await context.params;
@@ -111,10 +128,12 @@ export async function DELETE(
     id: string;
     account_name: string;
     drive_file_id: string;
+    title: string;
+    file_name: string;
   }>(
-    `SELECT id, account_name, drive_file_id
+    `SELECT id, account_name, drive_file_id, title, file_name
      FROM resources
-     WHERE id = $1
+     WHERE id = $1 AND is_deleted = FALSE
      LIMIT 1`,
     [id]
   );
@@ -126,21 +145,40 @@ export async function DELETE(
   const existing = existingRes.rows[0];
 
   try {
-    // Run Google Drive trash and Supabase deletion (cascading resource_chunks,
-    // votes, and comments) in parallel for minimal latency.
+    // Soft-delete in Supabase (preserving 30-day restore window) & move to Drive Trash in parallel
     await Promise.all([
       trashDriveFile({
         accountName: existing.account_name,
         driveFileId: existing.drive_file_id,
       }),
-      query(`DELETE FROM resources WHERE id = $1`, [id]),
+      query(
+        `UPDATE resources
+         SET is_deleted = TRUE,
+             deleted_at = NOW(),
+             deleted_by_user_id = $2,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [id, auth.user.id]
+      ),
     ]);
 
-    return NextResponse.json({ ok: true, id });
+    await recordAuditLog({
+      actorUserId: auth.user.id,
+      actorEmail: auth.user.email,
+      actorRole: auth.user.role,
+      action: "resource.soft_delete",
+      targetType: "resource",
+      targetId: id,
+      targetLabel: existing.file_name,
+      details: { title: existing.title, driveFileId: existing.drive_file_id },
+      ipAddress: getRequestIp(request),
+    });
+
+    return NextResponse.json({ ok: true, id, softDeleted: true });
   } catch (err) {
     console.error("[ADMIN DELETE ERROR]", { resourceId: id, err });
     return NextResponse.json(
-      { error: "Failed to delete file from Google Drive" },
+      { error: "Failed to move file to Google Drive Trash" },
       { status: 502 }
     );
   }

@@ -11,6 +11,8 @@
     "db:init": "tsx scripts/init-db.ts",
     "drive:auth": "tsx scripts/drive-auth.ts",
     "drive:sync": "tsx scripts/sync-drive.ts",
+    "tag:backfill": "tsx scripts/backfill-tags.ts",
+    "index:content": "tsx scripts/index-content.ts",
     "backup:weekly": "tsx scripts/backup-community-data.ts"
   },
   "dependencies": {

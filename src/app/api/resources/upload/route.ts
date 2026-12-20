@@ -1,6 +1,14 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUser } from "@/lib/auth";
+import {
+  EXAM_TYPES,
+  inferResourceMetadata,
+  RESOURCE_TYPES,
+  type ExamType,
+  type ResourceType,
+} from "@/lib/auto-tagger";
+import { requireRole, roleGuardErrorResponse } from "@/lib/rbac";
+import { enforceRateLimit } from "@/lib/rate-limit";
 import { query } from "@/lib/db";
 import {
   DriveStorageFullError,
@@ -10,9 +18,15 @@ import {
 import { FileValidationError, validateUploadFile } from "@/lib/validation";
 
 export async function POST(request: NextRequest) {
-  const user = await getCurrentUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const auth = await requireRole("contributor");
+  if (!auth.ok) {
+    return roleGuardErrorResponse(auth);
+  }
+  const user = auth.user;
+
+  const rateLimited = enforceRateLimit(request, "upload", user.id);
+  if (rateLimited) {
+    return rateLimited;
   }
 
   const totalStart = performance.now();
@@ -23,6 +37,12 @@ export async function POST(request: NextRequest) {
     const folderId = String(formData.get("folderId") || "").trim();
     const customTitle = String(formData.get("title") || "").trim();
     const requestId = String(formData.get("requestId") || "").trim();
+    const rawSubjectCode = String(formData.get("subjectCode") || "").trim();
+    const rawSemester = String(formData.get("semester") || "").trim();
+    const rawResourceType = String(formData.get("resourceType") || "").trim();
+    const rawExamType = String(formData.get("examType") || "").trim();
+    const rawAcademicYear = String(formData.get("academicYear") || "").trim();
+    const rawTags = String(formData.get("tags") || "").trim();
     const file = formData.get("file");
 
     if (!accountName || !folderId) {
@@ -130,22 +150,88 @@ export async function POST(request: NextRequest) {
     });
     const driveUploadMs = Math.round(performance.now() - driveStart);
 
-    // Step 3: Insert metadata row into Supabase
+    // Step 3: Insert metadata row into Supabase (no heavy PDF parsing or Gemini embeddings here)
     const dbStart = performance.now();
     const title = customTitle || safeFileName.replace(/\.[^/.]+$/, "");
     const storedMd5 = uploaded.md5Checksum || md5Checksum;
+
+    const inferred = inferResourceMetadata({
+      folderPath,
+      fileName: uploaded.fileName,
+      title,
+    });
+
+    const subjectCode = rawSubjectCode
+      ? rawSubjectCode.toUpperCase().slice(0, 32)
+      : inferred.subjectCode;
+    const semester = rawSemester ? rawSemester.slice(0, 32) : inferred.semester;
+    const resourceType: ResourceType = (
+      RESOURCE_TYPES as readonly string[]
+    ).includes(rawResourceType)
+      ? (rawResourceType as ResourceType)
+      : inferred.resourceType;
+    const examType: ExamType = (EXAM_TYPES as readonly string[]).includes(
+      rawExamType
+    )
+      ? (rawExamType as ExamType)
+      : inferred.examType;
+    const academicYear = rawAcademicYear
+      ? rawAcademicYear.slice(0, 32)
+      : inferred.academicYear;
+
+    let extraTags: string[] = [];
+    if (rawTags) {
+      if (rawTags.startsWith("[")) {
+        try {
+          const parsedTags = JSON.parse(rawTags);
+          if (Array.isArray(parsedTags)) {
+            extraTags = parsedTags.map((t) => String(t).trim().toLowerCase());
+          }
+        } catch {
+          extraTags = [];
+        }
+      } else {
+        extraTags = rawTags
+          .split(",")
+          .map((t) => t.trim().toLowerCase())
+          .filter(Boolean);
+      }
+    }
+
+    const finalTags = Array.from(
+      new Set([
+        ...extraTags,
+        ...inferred.tags,
+        ...(subjectCode ? [subjectCode.toLowerCase()] : []),
+        ...(semester ? [semester.toLowerCase()] : []),
+        ...(resourceType !== "other" ? [resourceType] : []),
+        ...(examType ? [examType] : []),
+        ...(academicYear ? [academicYear] : []),
+      ])
+    )
+      .filter((t) => t.length > 0 && t.length <= 40)
+      .slice(0, 15);
 
     const insertRes = await query<{ id: string; created_at: string }>(
       `INSERT INTO resources (
          account_name, drive_file_id, root_folder_id, parent_drive_id,
          title, file_name, mime_type, size_bytes, md5_checksum,
+         subject_code, semester, resource_type, exam_type, academic_year, tags,
          uploaded_by_user_id, extracted_text, is_deleted,
          drive_modified_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', FALSE, $11, NOW())
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, '', FALSE, $17, NOW())
        ON CONFLICT (account_name, drive_file_id) DO UPDATE
          SET title = EXCLUDED.title,
              md5_checksum = COALESCE(EXCLUDED.md5_checksum, resources.md5_checksum),
+             subject_code = COALESCE(EXCLUDED.subject_code, resources.subject_code),
+             semester = COALESCE(EXCLUDED.semester, resources.semester),
+             resource_type = EXCLUDED.resource_type,
+             exam_type = COALESCE(EXCLUDED.exam_type, resources.exam_type),
+             academic_year = COALESCE(EXCLUDED.academic_year, resources.academic_year),
+             tags = EXCLUDED.tags,
              is_deleted = FALSE,
+             deleted_at = NULL,
+             deleted_by_user_id = NULL,
              drive_modified_at = EXCLUDED.drive_modified_at,
              updated_at = NOW()
        RETURNING id, created_at`,
@@ -159,6 +245,12 @@ export async function POST(request: NextRequest) {
         uploaded.mimeType,
         uploaded.sizeBytes,
         storedMd5,
+        subjectCode,
+        semester,
+        resourceType,
+        examType,
+        academicYear,
+        finalTags,
         user.id,
         uploaded.modifiedTime,
       ]
@@ -208,6 +300,13 @@ export async function POST(request: NextRequest) {
       created_at: insertRes.rows[0].created_at,
       folder_path: folderPath,
       uploaded_by_email: user.email,
+      subject_code: subjectCode,
+      semester,
+      resource_type: resourceType,
+      exam_type: examType,
+      academic_year: academicYear,
+      tags: finalTags,
+      download_count: 0,
       vote_score: 0,
       user_vote: 0,
       comment_count: 0,

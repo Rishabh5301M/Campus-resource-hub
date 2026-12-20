@@ -532,6 +532,132 @@ export async function trashDriveFile(params: {
   }
 }
 
+/**
+ * Restores a file or folder from Google Drive Trash via files.update.
+ */
+export async function untrashDriveFile(params: {
+  accountName: string;
+  driveFileId: string;
+}): Promise<void> {
+  const account = findDriveAccount(params.accountName);
+  const drive = getDriveClientForAccount(account);
+  await drive.files.update({
+    fileId: params.driveFileId,
+    requestBody: { trashed: false },
+    supportsAllDrives: false,
+  });
+}
+
+/**
+ * Permanently deletes a file or folder from Google Drive via files.delete.
+ * Tolerates 404 if the item has already been purged from Drive Trash.
+ */
+export async function permanentlyDeleteDriveFile(params: {
+  accountName: string;
+  driveFileId: string;
+}): Promise<void> {
+  const account = findDriveAccount(params.accountName);
+  const drive = getDriveClientForAccount(account);
+  try {
+    await drive.files.delete({
+      fileId: params.driveFileId,
+      supportsAllDrives: false,
+    });
+  } catch (err) {
+    const status =
+      (err as { status?: number; code?: number; response?: { status?: number } })
+        ?.status ||
+      (err as { code?: number })?.code ||
+      (err as { response?: { status?: number } })?.response?.status;
+    if (status === 404) {
+      console.warn("[DRIVE_PURGE] File already purged from Drive (404)", {
+        accountName: params.accountName,
+        driveFileId: params.driveFileId,
+      });
+      return;
+    }
+    throw err;
+  }
+}
+
+export interface DriveAccountHealthStatus {
+  name: string;
+  rootFolderCount: number;
+  tokenValid: boolean;
+  expiresAt: string | null;
+  expiryWarning: string | null;
+  driveUserEmail: string | null;
+  storageLimitBytes: number | null;
+  storageUsageBytes: number | null;
+  error: string | null;
+}
+
+/**
+ * Verifies the owner OAuth refresh token for a Drive account by exchanging/using
+ * an access token and probing Drive `about.get`.
+ */
+export async function checkDriveAccountHealth(
+  account: DriveAccountConfig
+): Promise<DriveAccountHealthStatus> {
+  try {
+    const drive = getDriveClientForAccount(account);
+    const cache = getDriveAuthCache();
+    const cacheKey = `${account.name}:::${account.refreshToken}`;
+    const entry = cache.get(cacheKey);
+
+    if (entry) {
+      await entry.oauth2Client.getAccessToken();
+    }
+
+    const about = await drive.about.get({
+      fields: "user(emailAddress),storageQuota(limit,usage,usageInDrive)",
+    });
+
+    const expiryMs = entry?.expiryDate || entry?.oauth2Client.credentials.expiry_date || 0;
+    const expiresAt = expiryMs > 0 ? new Date(expiryMs).toISOString() : null;
+    const msUntilExpiry = expiryMs > 0 ? expiryMs - Date.now() : null;
+    const expiryWarning =
+      msUntilExpiry !== null && msUntilExpiry < 5 * 60_000
+        ? "Access token expiring soon (auto-refreshing via refresh token)."
+        : null;
+
+    const limitRaw = Number(about.data.storageQuota?.limit || 0);
+    const usageRaw = Number(
+      about.data.storageQuota?.usage ||
+        about.data.storageQuota?.usageInDrive ||
+        0
+    );
+
+    return {
+      name: account.name,
+      rootFolderCount: account.rootFolderIds.length,
+      tokenValid: true,
+      expiresAt,
+      expiryWarning,
+      driveUserEmail: about.data.user?.emailAddress || null,
+      storageLimitBytes: limitRaw > 0 ? limitRaw : null,
+      storageUsageBytes: usageRaw >= 0 ? usageRaw : null,
+      error: null,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const isInvalidGrant = message.toLowerCase().includes("invalid_grant");
+    return {
+      name: account.name,
+      rootFolderCount: account.rootFolderIds.length,
+      tokenValid: false,
+      expiresAt: null,
+      expiryWarning: isInvalidGrant
+        ? "Refresh token expired or revoked (check OAuth Consent Screen = In production & re-run npm run drive:auth)."
+        : "OAuth token check failed.",
+      driveUserEmail: null,
+      storageLimitBytes: null,
+      storageUsageBytes: null,
+      error: message,
+    };
+  }
+}
+
 interface FolderMeta {
   id: string;
   name: string;
@@ -654,6 +780,8 @@ async function upsertFolder(params: {
            root_folder_id = EXCLUDED.root_folder_id,
            folder_path = EXCLUDED.folder_path,
            is_deleted = FALSE,
+           deleted_at = NULL,
+           deleted_by_user_id = NULL,
            updated_at = NOW()`,
     [
       params.accountName,
@@ -750,6 +878,8 @@ async function upsertSyncedFilesBatch(items: SyncedFileInput[]) {
            md5_checksum = COALESCE(EXCLUDED.md5_checksum, resources.md5_checksum),
            web_view_link = EXCLUDED.web_view_link,
            is_deleted = FALSE,
+           deleted_at = NULL,
+           deleted_by_user_id = NULL,
            drive_modified_at = EXCLUDED.drive_modified_at,
            updated_at = NOW()`,
     [
@@ -1043,12 +1173,18 @@ export async function syncDriveAccount(
 
         if (change.removed || change.file?.trashed) {
           await query(
-            `UPDATE resources SET is_deleted = TRUE, updated_at = NOW()
+            `UPDATE resources
+             SET is_deleted = TRUE,
+                 deleted_at = COALESCE(deleted_at, NOW()),
+                 updated_at = NOW()
              WHERE account_name = $1 AND drive_file_id = $2`,
             [account.name, fileId]
           );
           await query(
-            `UPDATE drive_folders SET is_deleted = TRUE, updated_at = NOW()
+            `UPDATE drive_folders
+             SET is_deleted = TRUE,
+                 deleted_at = COALESCE(deleted_at, NOW()),
+                 updated_at = NOW()
              WHERE account_name = $1 AND drive_folder_id = $2`,
             [account.name, fileId]
           );
@@ -1070,12 +1206,18 @@ export async function syncDriveAccount(
         if (!ancestor) {
           // Outside configured rootFolderIds: ignore, and mark deleted if it was moved out
           await query(
-            `UPDATE resources SET is_deleted = TRUE, updated_at = NOW()
+            `UPDATE resources
+             SET is_deleted = TRUE,
+                 deleted_at = COALESCE(deleted_at, NOW()),
+                 updated_at = NOW()
              WHERE account_name = $1 AND drive_file_id = $2 AND is_deleted = FALSE`,
             [account.name, fileId]
           );
           await query(
-            `UPDATE drive_folders SET is_deleted = TRUE, updated_at = NOW()
+            `UPDATE drive_folders
+             SET is_deleted = TRUE,
+                 deleted_at = COALESCE(deleted_at, NOW()),
+                 updated_at = NOW()
              WHERE account_name = $1 AND drive_folder_id = $2 AND is_deleted = FALSE`,
             [account.name, fileId]
           );

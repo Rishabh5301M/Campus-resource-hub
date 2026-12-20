@@ -3,6 +3,7 @@
 import React, { useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   CopyCheck,
   ExternalLink,
@@ -10,6 +11,7 @@ import {
   Folder,
   FolderPlus,
   Loader2,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -17,6 +19,13 @@ import {
 import FolderTreeSelect from "./FolderTreeSelect";
 import type { DriveFolderItem, FolderTreeNode } from "@/lib/folder-tree";
 import type { NoteRequestItem } from "./RequestsView";
+import {
+  EXAM_TYPES,
+  inferResourceMetadata,
+  RESOURCE_TYPES,
+  type ExamType,
+  type ResourceType,
+} from "@/lib/auto-tagger";
 
 export interface UploadedResourceDTO {
   id: string;
@@ -33,9 +42,26 @@ export interface UploadedResourceDTO {
   created_at: string;
   folder_path: string | null;
   uploaded_by_email: string | null;
+  subject_code?: string | null;
+  semester?: string | null;
+  resource_type?: string | null;
+  exam_type?: string | null;
+  academic_year?: string | null;
+  tags?: string[];
+  download_count?: number;
   vote_score: number;
   user_vote: number;
   comment_count: number;
+}
+
+interface NearDuplicateMatch {
+  id: string;
+  title: string;
+  fileName: string;
+  folderPath: string | null;
+  similarityScore: number;
+  reason: string;
+  viewUrl: string;
 }
 
 interface QueuedUploadItem {
@@ -47,6 +73,8 @@ interface QueuedUploadItem {
   error?: string;
   duplicateMessage?: string;
   duplicateViewUrl?: string;
+  nearDuplicates?: NearDuplicateMatch[];
+  nearDuplicateConfirmed?: boolean;
 }
 
 const ACCEPTED_EXTENSIONS =
@@ -201,8 +229,22 @@ export default function UploadModal({
     failed: number;
   } | null>(null);
 
+  // Editable auto-tagged metadata confirmation state
+  const [metaSubjectCode, setMetaSubjectCode] = useState<string>("");
+  const [metaSemester, setMetaSemester] = useState<string>("");
+  const [metaResourceType, setMetaResourceType] = useState<ResourceType>("other");
+  const [metaExamType, setMetaExamType] = useState<ExamType>(null);
+  const [metaAcademicYear, setMetaAcademicYear] = useState<string>("");
+  const [metaTagsInput, setMetaTagsInput] = useState<string>("");
+  const [metaManuallyEdited, setMetaManuallyEdited] = useState<boolean>(false);
+
   const filesInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+
+  const selectedFolderNode = useMemo(
+    () => folderOptions.find((f) => f.key === selectedFolderKey) || null,
+    [folderOptions, selectedFolderKey]
+  );
 
   // Sync initialTitle when fulfilling a request opens the modal
   React.useEffect(() => {
@@ -210,8 +252,40 @@ export default function UploadModal({
       setCustomTitle(initialTitle);
       setBatchError(null);
       setBatchDoneSummary(null);
+      setMetaManuallyEdited(false);
     }
   }, [open, initialTitle]);
+
+  // Re-infer metadata chips automatically from destination folder + first queued file until manually edited
+  React.useEffect(() => {
+    if (!open || metaManuallyEdited) return;
+    const first = queue[0];
+    const combinedFolderPath = [
+      selectedFolderNode?.path || "",
+      first?.relativeFolderPath ? first.relativeFolderPath.split("/").join(" / ") : "",
+    ]
+      .filter(Boolean)
+      .join(" / ");
+
+    const inferred = inferResourceMetadata({
+      folderPath: combinedFolderPath,
+      fileName: first?.file.name || "",
+      title: queue.length === 1 ? customTitle : "",
+    });
+
+    setMetaSubjectCode(inferred.subjectCode || "");
+    setMetaSemester(inferred.semester || "");
+    setMetaResourceType(inferred.resourceType);
+    setMetaExamType(inferred.examType);
+    setMetaAcademicYear(inferred.academicYear || "");
+    setMetaTagsInput(inferred.tags.join(", "));
+  }, [
+    open,
+    metaManuallyEdited,
+    selectedFolderNode,
+    queue,
+    customTitle,
+  ]);
 
   const subfolderCount = useMemo(() => {
     const set = new Set(
@@ -246,6 +320,8 @@ export default function UploadModal({
     setBatchError(null);
     setBatchDoneSummary(null);
 
+    const addedItems: QueuedUploadItem[] = [];
+
     setQueue((prev) => {
       const existingSignatures = new Set(
         prev.map(
@@ -264,16 +340,46 @@ export default function UploadModal({
         const sig = `${cleanRel}/${entry.file.name}:${entry.file.size}:${entry.file.lastModified}`;
         if (existingSignatures.has(sig)) continue;
         existingSignatures.add(sig);
-        next.push({
+        const queued: QueuedUploadItem = {
           localId: `${sig}-${Math.random().toString(36).slice(2, 9)}`,
           file: entry.file,
           relativeFolderPath: cleanRel,
           status: "pending",
           progress: 0,
-        });
+        };
+        next.push(queued);
+        addedItems.push(queued);
       }
       return next;
     });
+
+    // Non-blocking pg_trgm near-duplicate check for newly queued files (cap first 15 per drop)
+    for (const item of addedItems.slice(0, 15)) {
+      void (async () => {
+        try {
+          const res = await fetch("/api/resources/check-duplicate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              fileName: item.file.name,
+              title: item.file.name.replace(/\.[^/.]+$/, ""),
+            }),
+          });
+          if (!res.ok) return;
+          const data = await res.json();
+          const near: NearDuplicateMatch[] = data.nearDuplicates || [];
+          if (near.length > 0) {
+            setQueue((prev) =>
+              prev.map((q) =>
+                q.localId === item.localId ? { ...q, nearDuplicates: near } : q
+              )
+            );
+          }
+        } catch {
+          // Non-blocking soft warning check
+        }
+      })();
+    }
   }
 
   function handleSelectFilesChange(e: React.ChangeEvent<HTMLInputElement>) {
@@ -480,6 +586,26 @@ export default function UploadModal({
             formData.set("folderId", resolvedFolderId);
             if (isSingleFileUpload && customTitle.trim()) {
               formData.set("title", customTitle.trim());
+            }
+            if (isSingleFileUpload || metaManuallyEdited) {
+              if (metaSubjectCode.trim()) {
+                formData.set("subjectCode", metaSubjectCode.trim());
+              }
+              if (metaSemester.trim()) {
+                formData.set("semester", metaSemester.trim());
+              }
+              if (metaResourceType && metaResourceType !== "other") {
+                formData.set("resourceType", metaResourceType);
+              }
+              if (metaExamType) {
+                formData.set("examType", metaExamType);
+              }
+              if (metaAcademicYear.trim()) {
+                formData.set("academicYear", metaAcademicYear.trim());
+              }
+              if (metaTagsInput.trim()) {
+                formData.set("tags", metaTagsInput.trim());
+              }
             }
             if (fulfillingRequest && !fulfilledHandled) {
               formData.set("requestId", fulfillingRequest.id);
@@ -739,6 +865,129 @@ export default function UploadModal({
             </div>
           </div>
 
+          {/* Editable Auto-Tagged Metadata Confirmation */}
+          {queue.length > 0 && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                  <Sparkles className="h-3.5 w-3.5 text-emerald-600" />
+                  <span>Auto-Detected Tags (editable)</span>
+                </div>
+                {metaManuallyEdited && (
+                  <button
+                    type="button"
+                    onClick={() => setMetaManuallyEdited(false)}
+                    className="text-[11px] font-medium text-emerald-700 hover:underline"
+                  >
+                    Reset to auto-detect
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Subject Code
+                  </label>
+                  <input
+                    type="text"
+                    value={metaSubjectCode}
+                    onChange={(e) => {
+                      setMetaManuallyEdited(true);
+                      setMetaSubjectCode(e.target.value);
+                    }}
+                    placeholder="e.g. CS2001"
+                    className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Semester
+                  </label>
+                  <input
+                    type="text"
+                    value={metaSemester}
+                    onChange={(e) => {
+                      setMetaManuallyEdited(true);
+                      setMetaSemester(e.target.value);
+                    }}
+                    placeholder="e.g. Sem 2"
+                    className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Type
+                  </label>
+                  <select
+                    value={metaResourceType}
+                    onChange={(e) => {
+                      setMetaManuallyEdited(true);
+                      setMetaResourceType(e.target.value as ResourceType);
+                    }}
+                    className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs focus:border-emerald-600 focus:outline-none"
+                  >
+                    {RESOURCE_TYPES.map((rt) => (
+                      <option key={rt} value={rt}>
+                        {rt}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                    Exam / Year
+                  </label>
+                  <div className="mt-0.5 flex gap-1">
+                    <select
+                      value={metaExamType || ""}
+                      onChange={(e) => {
+                        setMetaManuallyEdited(true);
+                        setMetaExamType(
+                          (e.target.value || null) as ExamType
+                        );
+                      }}
+                      className="w-1/2 rounded-lg border border-slate-300 bg-white px-1.5 py-1 text-xs focus:border-emerald-600 focus:outline-none"
+                    >
+                      <option value="">Any</option>
+                      {EXAM_TYPES.map((et) => (
+                        <option key={et} value={et}>
+                          {et}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={metaAcademicYear}
+                      onChange={(e) => {
+                        setMetaManuallyEdited(true);
+                        setMetaAcademicYear(e.target.value);
+                      }}
+                      placeholder="2024"
+                      className="w-1/2 rounded-lg border border-slate-300 bg-white px-1.5 py-1 text-xs focus:border-emerald-600 focus:outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-semibold uppercase tracking-wide text-slate-500">
+                  Tags (comma-separated)
+                </label>
+                <input
+                  type="text"
+                  value={metaTagsInput}
+                  onChange={(e) => {
+                    setMetaManuallyEdited(true);
+                    setMetaTagsInput(e.target.value);
+                  }}
+                  placeholder="physics, pyq, mid-sem, 2024"
+                  className="mt-0.5 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
+            </div>
+          )}
+
           {/* Queued Files Preview List */}
           {queue.length > 0 && (
             <div className="rounded-xl border border-slate-200 bg-white">
@@ -789,6 +1038,48 @@ export default function UploadModal({
                           </span>
                         </div>
                       )}
+
+                      {item.status === "pending" &&
+                        item.nearDuplicates &&
+                        item.nearDuplicates.length > 0 &&
+                        !item.nearDuplicateConfirmed && (
+                          <div className="mt-1 flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-900">
+                            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                            <span>
+                              Similar file exists:{" "}
+                              <strong>
+                                {item.nearDuplicates[0].folderPath
+                                  ? `${item.nearDuplicates[0].folderPath} / `
+                                  : ""}
+                                {item.nearDuplicates[0].fileName}
+                              </strong>{" "}
+                              ({Math.round(item.nearDuplicates[0].similarityScore * 100)}% match)
+                            </span>
+                            <a
+                              href={item.nearDuplicates[0].viewUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="font-semibold underline hover:text-amber-950"
+                            >
+                              Preview
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setQueue((prev) =>
+                                  prev.map((q) =>
+                                    q.localId === item.localId
+                                      ? { ...q, nearDuplicateConfirmed: true }
+                                      : q
+                                  )
+                                )
+                              }
+                              className="font-semibold text-emerald-800 underline"
+                            >
+                              Continue anyway
+                            </button>
+                          </div>
+                        )}
 
                       {item.status === "duplicate" && item.duplicateMessage && (
                         <div className="flex flex-wrap items-center gap-2 text-[11px] text-amber-800">

@@ -1,16 +1,16 @@
 import { NextResponse } from "next/server";
-import { requireAdminUser } from "@/lib/auth";
+import { requireRole, roleGuardErrorResponse } from "@/lib/rbac";
 import { query } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const auth = await requireAdminUser();
+  const auth = await requireRole("moderator");
   if (!auth.ok) {
-    return NextResponse.json({ error: auth.error }, { status: auth.status });
+    return roleGuardErrorResponse(auth);
   }
 
-  const [allUploadsRes, commentsRes] = await Promise.all([
+  const [allUploadsRes, commentsRes, trashCountsRes] = await Promise.all([
     query(
       `SELECT
          r.id,
@@ -66,14 +66,22 @@ export async function GET() {
        ORDER BY c.created_at DESC
        LIMIT 100`
     ),
+    query<{ trash_resources: number; trash_folders: number }>(
+      `SELECT
+         (SELECT COUNT(*)::int FROM resources WHERE is_deleted = TRUE) AS trash_resources,
+         (SELECT COUNT(*)::int FROM drive_folders WHERE is_deleted = TRUE) AS trash_folders`
+    ),
   ]);
 
   const allUploads = allUploadsRes.rows;
   const recentUploads = allUploads.slice(0, 50);
+  const trashResources = trashCountsRes.rows[0]?.trash_resources ?? 0;
+  const trashFolders = trashCountsRes.rows[0]?.trash_folders ?? 0;
 
   return NextResponse.json({
     recentUploads,
     allUploads,
     commentsFeed: commentsRes.rows,
+    trashCount: trashResources + trashFolders,
   });
 }

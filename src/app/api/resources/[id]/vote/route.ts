@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getCurrentUser } from "@/lib/auth";
+import { requireRole, roleGuardErrorResponse } from "@/lib/rbac";
 import { query } from "@/lib/db";
 
 const voteSchema = z.object({
@@ -11,10 +11,11 @@ export async function POST(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const user = await getCurrentUser();
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  const auth = await requireRole("contributor");
+  if (!auth.ok) {
+    return roleGuardErrorResponse(auth);
   }
+  const user = auth.user;
 
   const { id } = await context.params;
   const body = await request.json().catch(() => null);

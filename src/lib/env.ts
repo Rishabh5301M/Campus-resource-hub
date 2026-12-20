@@ -138,9 +138,19 @@ function positiveInt(raw: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
+function nonNegativeInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
+}
+
 export function getEnv() {
   const { allowedEmailDomains, allowAnyEmailDomain } =
     parseAllowedEmailDomains();
+
+  const rateLimitRaw = process.env.RATE_LIMIT_ENABLED?.trim().toLowerCase();
+  const rateLimitEnabled =
+    rateLimitRaw !== "false" && rateLimitRaw !== "0" && rateLimitRaw !== "off";
 
   return {
     appName: process.env.NEXT_PUBLIC_APP_NAME?.trim() || "Campus Resource Hub",
@@ -162,12 +172,20 @@ export function getEnv() {
     adminEmails: parseEmailList(process.env.ADMIN_EMAILS),
     driveAccounts: parseDriveAccounts(process.env.DRIVE_ACCOUNTS),
     maxUploadSizeMb: positiveInt(process.env.MAX_UPLOAD_SIZE_MB, 25),
+    rateLimitEnabled,
+    autoSyncIntervalMinutes: nonNegativeInt(
+      process.env.AUTO_SYNC_INTERVAL_MINUTES,
+      0
+    ),
+    clamavHost: process.env.CLAMAV_HOST?.trim() || "",
+    clamavPort: positiveInt(process.env.CLAMAV_PORT, 3310),
+    sofficePath: process.env.SOFFICE_PATH?.trim() || "",
     geminiApiKey: process.env.GEMINI_API_KEY || "",
     geminiEmbeddingModel:
-      process.env.GEMINI_EMBEDDING_MODEL || "text-embedding-004",
+      process.env.GEMINI_EMBEDDING_MODEL?.trim() || "gemini-embedding-2",
     embeddingDimensions: positiveInt(process.env.EMBEDDING_DIMENSIONS, 768),
-    maxExtractedChars: positiveInt(process.env.MAX_EXTRACTED_CHARS, 12000),
-    maxChunksPerFile: positiveInt(process.env.MAX_CHUNKS_PER_FILE, 4),
-    chunkSizeChars: positiveInt(process.env.CHUNK_SIZE_CHARS, 1800),
+    maxExtractedChars: positiveInt(process.env.MAX_EXTRACTED_CHARS, 25000),
+    maxChunksPerFile: positiveInt(process.env.MAX_CHUNKS_PER_FILE, 12),
+    chunkSizeChars: positiveInt(process.env.CHUNK_SIZE_CHARS, 2200),
   };
 }
